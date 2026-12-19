@@ -1,0 +1,134 @@
+
+name: Build Redmi 9A Kernel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          ref: yoka_rb2
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache clang curl \
+            device-tree-compiler flex gawk git \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu \
+            binutils-arm-linux-gnueabi \
+            libelf-dev libncurses-dev libssl-dev \
+            python3 unzip wget zip
+
+      - name: Download and adapt build script
+        shell: bash
+        run: |
+          curl -fL --retry 3 \
+            -o build.sh \
+            "https://raw.githubusercontent.com/OctopusROM/kernel_xiaomi_sm8250/lineage-23.2/build.sh"
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("build.sh")
+          s = p.read_text()
+
+          ksu_cmd = (
+              'curl -LSs "https://raw.githubusercontent.com/'
+              'backslashxx/KernelSU/master/kernel/setup.sh" | bash'
+          )
+
+          if ksu_cmd not in s:
+              raise SystemExit("Cannot find KernelSU integration command")
+
+          check = r'''
+              echo "===== Checking KernelSU UAPI ====="
+
+              KSU_FOUND=0
+
+              for header in \
+                  KernelSU/uapi/supercall.h \
+                  KernelSU/kernel/include/uapi/supercall.h
+              do
+                  if [ -f "$header" ]; then
+                      KSU_FOUND=1
+                      grep -Eq \
+                        'KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*7' \
+                        "$header" || {
+                          echo "UAPI 7 not found: $header"
+                          exit 1
+                      }
+                  fi
+              done
+
+              [ "$KSU_FOUND" = "1" ] || {
+                  echo "KernelSU UAPI header not found"
+                  exit 1
+              }
+
+              grep -R -q \
+                'KSU_IOCTL_GET_UID_POLICY_SNAPSHOT' \
+                KernelSU/kernel/supercall || {
+                  echo "Missing UID policy snapshot handler"
+                  exit 1
+              }
+
+              grep -R -q \
+                'KSU_IOCTL_GET_UID_POLICY_EVENT_FD' \
+                KernelSU/kernel/supercall || {
+                  echo "Missing UID policy event handler"
+                  exit 1
+              }
+
+              test -s KernelSU/kernel/policy/uid_policy.c || {
+                  echo "Missing uid_policy implementation"
+                  exit 1
+              }
+
+              git -C KernelSU log -1 --oneline
+              echo "UAPI 7 check passed"
+          '''
+
+          s = s.replace(ksu_cmd, ksu_cmd + "\n" + check, 1)
+
+          ak = (
+              "git clone https://github.com/liyafe1997/AnyKernel3 "
+              "-b kona --single-branch --depth=1 anykernel"
+          )
+
+          if ak not in s:
+              raise SystemExit("Cannot find AnyKernel3 integration command")
+
+          ak_patch = r'''
+          sed -i \
+            -e 's/do.devicecheck=0/do.devicecheck=1/' \
+            -e 's/device.name1=alioth/device.name1=dandelion/' \
+            -e 's/device.name2=aliothin/device.name2=blossom/' \
+            anykernel/anykernel.sh
+          '''
+
+          s = s.replace(ak, ak + "\n" + ak_patch, 1)
+          p.write_text(s)
+          PY
+
+      - name: Build kernel
+        run: bash build.sh blossom ksu
+
+      - name: Check output
+        run: |
+          ls -lh Kernel_AOSP_blossom_KernelSU_*.zip
+          unzip -l Kernel_AOSP_blossom_KernelSU_*.zip
+
+      - name: Upload kernel package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Redmi-9A-Kernel
+          path: Kernel_AOSP_blossom_KernelSU_*.zip
+          if-no-files-found: error
