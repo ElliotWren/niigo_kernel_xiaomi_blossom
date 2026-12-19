@@ -1,5 +1,5 @@
 
-name: Build Redmi 9A Kernel
+name: Redmi 9A KernelSU UAPI7 Port Check
 
 on:
   workflow_dispatch:
@@ -8,78 +8,45 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build blossom with KernelSU UAPI 7
+  inspect:
+    name: Inspect Linux 4.19.325 and KernelSU UAPI7
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 30
 
     env:
-      KSU_BASE_TAG: v3.3.1-xx-20261207-42423a37
-      KSU_UAPI7_COMMIT: 825a389b6880bfdd483ab80e2d5949d0456162e0
+      KERNEL_BRANCH: niigo_yoka
+      KSU_TAG: v3.3.1-xx-20261207-42423a37
+      UAPI7_COMMIT: 825a389b6880bfdd483ab80e2d5949d0456162e0
 
     steps:
-      # 1. 获取 Redmi 9A 内核源码
-      - name: Checkout kernel source
+      - name: Checkout workflow repository
         uses: actions/checkout@v4
-        with:
-          ref: yoka_rb2
-          fetch-depth: 0
 
-      # 2. 安装编译环境
-      - name: Install dependencies
+      - name: Clone Redmi 9A kernel
         shell: bash
         run: |
           set -euo pipefail
 
-          sudo apt-get update
+          git clone \
+            --depth 1 \
+            --single-branch \
+            --branch "$KERNEL_BRANCH" \
+            https://github.com/jonjeexe/niigo_kernel_xiaomi_blossom.git \
+            kernel
 
-          sudo apt-get install -y \
-            bc \
-            bison \
-            build-essential \
-            ccache \
-            clang \
-            cpio \
-            curl \
-            device-tree-compiler \
-            flex \
-            gawk \
-            git \
-            gcc-aarch64-linux-gnu \
-            gcc-arm-linux-gnueabi \
-            binutils-aarch64-linux-gnu \
-            binutils-arm-linux-gnueabi \
-            libelf-dev \
-            libncurses-dev \
-            libssl-dev \
-            lz4 \
-            perl \
-            python3 \
-            rsync \
-            unzip \
-            wget \
-            zip \
-            zstd
+          cd kernel
 
-          echo "===== Compiler versions ====="
-          clang --version
-          aarch64-linux-gnu-ld --version
-          arm-linux-gnueabi-ld --version
+          echo "===== Kernel version ====="
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
 
-      # 3. 检查内核源码
-      - name: Verify kernel source
-        shell: bash
-        run: |
-          set -euo pipefail
+          grep -q '^VERSION = 4' Makefile
+          grep -q '^PATCHLEVEL = 19' Makefile
+          grep -q '^SUBLEVEL = 325' Makefile
 
-          test -f Makefile
-          test -f arch/arm64/configs/blossom_defconfig
-          test -f drivers/Kconfig
-          test -f drivers/Makefile
-
-          grep -q 'VERSION = 4' Makefile
-          grep -q 'PATCHLEVEL = 19' Makefile
-          grep -q 'SUBLEVEL = 275' Makefile
+          echo "===== Device configuration ====="
+          grep -E \
+            'CONFIG_LOCALVERSION=|CONFIG_ARCH_MEDIATEK=|CONFIG_MACH_MT6765=|CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE|CONFIG_ARCH_MTK_PROJECT=' \
+            arch/arm64/configs/blossom_defconfig
 
           grep -q 'CONFIG_ARCH_MEDIATEK=y' \
             arch/arm64/configs/blossom_defconfig
@@ -87,217 +54,120 @@ jobs:
           grep -q 'CONFIG_MACH_MT6765=y' \
             arch/arm64/configs/blossom_defconfig
 
+          grep -q 'CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y' \
+            arch/arm64/configs/blossom_defconfig
+
           echo "Kernel source verification passed."
 
-      # 4. 下载并修改编译脚本
-      - name: Prepare build script
+      - name: Clone xxKSU
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone \
+            --depth 1 \
+            --single-branch \
+            --branch "$KSU_TAG" \
+            https://github.com/Najip/xxKSU.git \
+            kernel/KernelSU
+
+          echo "===== KernelSU source version ====="
+          git -C kernel/KernelSU log -1 --oneline
+          grep -n 'KERNEL_SU_UAPI_VERSION' \
+            kernel/KernelSU/uapi/supercall.h
+
+          echo "===== Unity build structure ====="
+          grep -nE \
+            'unity build|policy/.*\.c|manager/.*\.c|supercall/.*\.c' \
+            kernel/KernelSU/kernel/ksu.c
+
+      - name: Download official UAPI7 patch
         shell: bash
         run: |
           set -euo pipefail
 
           curl -fL --retry 3 \
-            -o build.sh \
-            "https://raw.githubusercontent.com/OctopusROM/kernel_xiaomi_sm8250/lineage-23.2/build.sh"
+            -o uapi7.patch \
+            "https://github.com/tiann/KernelSU/commit/${UAPI7_COMMIT}.patch"
 
-          python3 - <<'PY'
-          from pathlib import Path
+          echo "===== Patch information ====="
+          head -25 uapi7.patch
 
-          p = Path("build.sh")
-          s = p.read_text()
-
-          # 替换已经失效的 Backslashxx 下载地址
-          old_ksu = (
-              'curl -LSs "https://raw.githubusercontent.com/'
-              'backslashxx/KernelSU/master/kernel/setup.sh" | bash'
-          )
-
-          if s.count(old_ksu) != 1:
-              raise SystemExit(
-                  "Cannot find the original KernelSU setup command."
-              )
-
-          new_ksu = r"""
-          echo "===== Setting up KernelSU ====="
-
-          curl -fL --retry 3 \
-            -o "$RUNNER_TEMP/ksu-setup.sh" \
-            "https://raw.githubusercontent.com/Najip/xxKSU/${KSU_BASE_TAG}/kernel/setup.sh"
-
-          bash "$RUNNER_TEMP/ksu-setup.sh" "$KSU_BASE_TAG"
-
-          echo "===== Checking KernelSU base tag ====="
-
-          ACTUAL_TAG="$(git -C KernelSU describe --tags --exact-match)"
-
-          if [ "$ACTUAL_TAG" != "$KSU_BASE_TAG" ]; then
-              echo "Unexpected KernelSU tag: $ACTUAL_TAG"
-              exit 1
-          fi
-
-          echo "===== Fetching official KernelSU UAPI 7 patch ====="
-
-          git -C KernelSU config user.name "GitHub Actions"
-          git -C KernelSU config user.email "actions@github.com"
-
-          git -C KernelSU remote add tiann \
-            https://github.com/tiann/KernelSU.git
-
-          git -C KernelSU fetch --no-tags tiann main
-
-          echo "===== Applying UAPI 7 commit ====="
-
-          git -C KernelSU cherry-pick --no-edit "$KSU_UAPI7_COMMIT"
-
-          echo "===== Verifying UAPI 7 ====="
-
-          grep -Eq \
-            'KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*7' \
-            KernelSU/uapi/supercall.h
-
-          grep -q \
-            'KSU_IOCTL_GET_UID_POLICY_SNAPSHOT' \
-            KernelSU/kernel/supercall/dispatch.c
-
-          grep -q \
-            'KSU_IOCTL_GET_UID_POLICY_EVENT_FD' \
-            KernelSU/kernel/supercall/dispatch.c
-
-          grep -q \
-            'policy/uid_policy.o' \
-            KernelSU/kernel/Kbuild
-
-          test -s KernelSU/kernel/policy/uid_policy.c
-          test -s KernelSU/kernel/policy/uid_policy.h
-
-          git -C KernelSU log -1 --oneline
-
-          echo "KernelSU UAPI 7 verification passed."
-          """
-
-          new_ksu = "\n".join(
-              "    " + line if line else ""
-              for line in new_ksu.strip().splitlines()
-          )
-
-          s = s.replace(old_ksu, new_ksu, 1)
-
-          # 使用 raw.githubusercontent.com 下载 Baseband-guard
-          old_bbg = (
-              'curl -LSs "https://github.com/vc-teahouse/'
-              'Baseband-guard/raw/main/setup.sh" | bash'
-          )
-
-          new_bbg = (
-              'curl -fL --retry 3 '
-              '"https://raw.githubusercontent.com/'
-              'vc-teahouse/Baseband-guard/main/setup.sh" | bash'
-          )
-
-          if old_bbg not in s:
-              raise SystemExit(
-                  "Cannot find the original Baseband-guard command."
-              )
-
-          s = s.replace(old_bbg, new_bbg, 1)
-
-          # 把 DTB 也复制进 AnyKernel3 包
-          old_dtb = (
-              '#cp out/arch/arm64/boot/dtb anykernel/kernels/'
-          )
-
-          if old_dtb not in s:
-              raise SystemExit("Cannot find the DTB packaging line.")
-
-          s = s.replace(
-              old_dtb,
-              'cp out/arch/arm64/boot/dtb anykernel/kernels/',
-              1
-          )
-
-          # 检查 AnyKernel3 下载命令
-          ak_clone = (
-              'git clone https://github.com/liyafe1997/AnyKernel3 '
-              '-b kona --single-branch --depth=1 anykernel'
-          )
-
-          if ak_clone not in s:
-              raise SystemExit("Cannot find the AnyKernel3 clone command.")
-
-          # 适配 Redmi 9A 的设备检查及 DTB 打包
-          ak_patch = r"""
-          sed -i \
-            -e 's/^do.devicecheck=0$/do.devicecheck=1/' \
-            -e 's/^device.name1=alioth$/device.name1=dandelion/' \
-            -e 's/^device.name2=aliothin$/device.name2=blossom/' \
-            -e 's/^device.name3=apollo$/device.name3=/' \
-            -e 's/^device.name4=apolloin$/device.name4=/' \
-            -e 's/^device.name5=lmi$/device.name5=/' \
-            -e 's|^# mv \$home/kernels/dtb \$home/dtb;|mv $home/kernels/dtb $home/dtb;|' \
-            anykernel/anykernel.sh
-
-          echo "===== AnyKernel device configuration ====="
-          grep -nE 'devicecheck|device.name|kernels/dtb' \
-            anykernel/anykernel.sh
-          """
-
-          s = s.replace(
-              ak_clone,
-              ak_clone + "\n" + ak_patch.strip(),
-              1
-          )
-
-          p.write_text(s)
-
-          print("Build script successfully prepared.")
-
-      # 5. 编译内核
-      - name: Build kernel
+      - name: Test UAPI7 patch compatibility
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "===== Starting Redmi 9A build ====="
+          KSU_DIR="$GITHUB_WORKSPACE/kernel/KernelSU"
+          TEST_DIR="$RUNNER_TEMP/KernelSU-apply-test"
 
-          bash build.sh blossom ksu
+          cp -a "$KSU_DIR" "$TEST_DIR"
 
-      # 6. 检查输出刷机包
-      - name: Verify kernel package
-        shell: bash
-        run: |
-          set -euo pipefail
+          echo "===== Checking patch compatibility ====="
 
-          shopt -s nullglob
+          set +e
+          git -C "$TEST_DIR" apply --check --verbose \
+            "$GITHUB_WORKSPACE/uapi7.patch" \
+            > "$GITHUB_WORKSPACE/apply-check.log" 2>&1
+          CHECK_STATUS=$?
+          set -e
 
-          zips=(Kernel_AOSP_blossom_KernelSU_*.zip)
+          cat "$GITHUB_WORKSPACE/apply-check.log"
 
-          if [ "${#zips[@]}" -ne 1 ]; then
-              echo "Expected exactly one kernel ZIP."
-              ls -lh Kernel_AOSP* || true
-              exit 1
-          fi
+          echo "Patch check exit code: $CHECK_STATUS"
 
-          ZIP_FILE="${zips[0]}"
+          echo "===== Testing partial application ====="
 
-          echo "===== Package information ====="
-          ls -lh "$ZIP_FILE"
+          set +e
+          git -C "$TEST_DIR" apply --reject \
+            --whitespace=nowarn \
+            "$GITHUB_WORKSPACE/uapi7.patch" \
+            > "$GITHUB_WORKSPACE/apply-reject.log" 2>&1
+          APPLY_STATUS=$?
+          set -e
 
-          unzip -l "$ZIP_FILE"
+          cat "$GITHUB_WORKSPACE/apply-reject.log"
 
-          unzip -Z1 "$ZIP_FILE" > "$RUNNER_TEMP/package-files.txt"
+          echo "Partial application exit code: $APPLY_STATUS"
 
-          grep -Fxq "kernels/Image" \
-            "$RUNNER_TEMP/package-files.txt"
+          echo "===== Rejected hunks ====="
 
-          grep -Fxq "kernels/dtb" \
-            "$RUNNER_TEMP/package-files.txt"
+          find "$TEST_DIR" -name '*.rej' -print \
+            | tee "$GITHUB_WORKSPACE/rejected-files.txt"
 
-          echo "Kernel Image and DTB are included."
+          echo "===== Modified files ====="
 
-      # 7. 上传编译产物
-      - name: Upload kernel package
+          git -C "$TEST_DIR" status --short \
+            | tee "$GITHUB_WORKSPACE/modified-files.txt"
+
+          {
+            echo "# Redmi 9A KernelSU UAPI7 port report"
+            echo
+            echo "Kernel: Linux 4.19.325"
+            echo "Kernel branch: $KERNEL_BRANCH"
+            echo "KernelSU tag: $KSU_TAG"
+            echo "UAPI7 commit: $UAPI7_COMMIT"
+            echo
+            echo "Patch check exit code: $CHECK_STATUS"
+            echo "Partial application exit code: $APPLY_STATUS"
+            echo
+            echo "## Rejected files"
+            cat "$GITHUB_WORKSPACE/rejected-files.txt"
+            echo
+            echo "## Modified files"
+            cat "$GITHUB_WORKSPACE/modified-files.txt"
+          } | tee "$GITHUB_WORKSPACE/port-report.txt"
+
+      - name: Upload inspection report
         uses: actions/upload-artifact@v4
         with:
-          name: Redmi-9A-Kernel-UAPI7
-          path: Kernel_AOSP_blossom_KernelSU_*.zip
+          name: Redmi9A-UAPI7-Port-Inspection
+          path: |
+            port-report.txt
+            apply-check.log
+            apply-reject.log
+            rejected-files.txt
+            modified-files.txt
+            uapi7.patch
           if-no-files-found: error
           retention-days: 7
