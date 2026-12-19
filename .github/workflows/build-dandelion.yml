@@ -17,14 +17,16 @@ jobs:
       KERNEL_BRANCH: niigo_yoka
       KSU_TAG: v3.3.1-xx-20261207-42423a37
       UAPI7_COMMIT: 825a389b6880bfdd483ab80e2d5949d0456162e0
+      UNITY_COMMIT: 86f62601a1584729797e72ca97edce5f0d4e9040
 
     steps:
+      # 1. 获取当前工作流仓库
       - name: Checkout workflow repository
         uses: actions/checkout@v4
         with:
           path: workflow
-        
 
+      # 2. 下载 Redmi 9A 4.19.325 内核源码
       - name: Clone Redmi 9A kernel
         shell: bash
         run: |
@@ -47,6 +49,7 @@ jobs:
           grep -q '^SUBLEVEL = 325' Makefile
 
           echo "===== Device configuration ====="
+
           grep -E \
             'CONFIG_LOCALVERSION=|CONFIG_ARCH_MEDIATEK=|CONFIG_MACH_MT6765=|CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE|CONFIG_ARCH_MTK_PROJECT=' \
             arch/arm64/configs/blossom_defconfig
@@ -62,6 +65,7 @@ jobs:
 
           echo "Kernel source verification passed."
 
+      # 3. 获取 xxKSU
       - name: Clone xxKSU
         shell: bash
         run: |
@@ -75,16 +79,19 @@ jobs:
             kernel/KernelSU
 
           echo "===== KernelSU source version ====="
+
           git -C kernel/KernelSU log -1 --oneline
+
           grep -n 'KERNEL_SU_UAPI_VERSION' \
             kernel/KernelSU/uapi/supercall.h
 
           echo "===== Unity build structure ====="
+
           grep -nE \
             'unity build|policy/.*\.c|manager/.*\.c|supercall/.*\.c' \
             kernel/KernelSU/kernel/ksu.c
 
-      
+      # 4. 下载官方补丁与 Unity 兼容补丁
       - name: Download UAPI7 patches
         shell: bash
         run: |
@@ -92,11 +99,11 @@ jobs:
 
           curl -fL --retry 3 \
             -o official-uapi7.patch \
-            "https://github.com/tiann/KernelSU/commit/825a389b6880bfdd483ab80e2d5949d0456162e0.patch"
+            "https://github.com/tiann/KernelSU/commit/${UAPI7_COMMIT}.patch"
 
           curl -fL --retry 3 \
             -o unity-uapi7.patch \
-            "https://github.com/doubledashdot/sKernelSU/commit/86f62601a1584729797e72ca97edce5f0d4e9040.patch"
+            "https://github.com/doubledashdot/sKernelSU/commit/${UNITY_COMMIT}.patch"
 
           echo "===== Official patch ====="
           head -8 official-uapi7.patch
@@ -104,8 +111,7 @@ jobs:
           echo "===== Unity compatibility patch ====="
           head -8 unity-uapi7.patch
 
-
-      
+      # 5. 测试组合移植
       - name: Test combined UAPI7 port
         shell: bash
         run: |
@@ -113,62 +119,59 @@ jobs:
 
           KSU_DIR="$GITHUB_WORKSPACE/kernel/KernelSU"
           TEST_DIR="$RUNNER_TEMP/KernelSU-uapi7-test"
+          BASE_SNAPSHOT="$RUNNER_TEMP/KernelSU-base-snapshot"
 
-          rm -rf "$TEST_DIR"
+          rm -rf "$TEST_DIR" "$BASE_SNAPSHOT"
+
           cp -a "$KSU_DIR" "$TEST_DIR"
+          cp -a "$KSU_DIR" "$BASE_SNAPSHOT"
+
+          mkdir -p source-snapshot/base
+          mkdir -p source-snapshot/partial
 
           echo "===== Applying official userspace changes ====="
 
-          set +e
-          git -C "$TEST_DIR" apply --check --verbose \
+          if git -C "$TEST_DIR" apply --check --verbose \
             --exclude='kernel/**' \
             "$GITHUB_WORKSPACE/official-uapi7.patch" \
-            > official-check.log 2>&1
+            > official-check.log 2>&1; then
 
-          OFFICIAL_STATUS=$?
-          set -e
+            echo "Official userspace patch check passed."
 
-          cat official-check.log
+            git -C "$TEST_DIR" apply \
+              --exclude='kernel/**' \
+              "$GITHUB_WORKSPACE/official-uapi7.patch"
 
-          if [ "$OFFICIAL_STATUS" -ne 0 ]; then
-            echo "Official userspace patch failed."
+            OFFICIAL_STATUS=0
+          else
+            echo "Official userspace patch check failed."
+            cat official-check.log
             exit 1
           fi
 
-          git -C "$TEST_DIR" apply \
-            --exclude='kernel/**' \
-            "$GITHUB_WORKSPACE/official-uapi7.patch"
+          echo "===== Testing Unity-compatible kernel patch ====="
 
-          echo "===== Testing unity-compatible kernel patch ====="
-
-          set +e
-          git -C "$TEST_DIR" apply --check --verbose \
+          if git -C "$TEST_DIR" apply --check --verbose \
             "$GITHUB_WORKSPACE/unity-uapi7.patch" \
-            > unity-check.log 2>&1
+            > unity-check.log 2>&1; then
 
-          UNITY_STATUS=$?
-          set -e
-
-          cat unity-check.log
-
-          if [ "$UNITY_STATUS" -eq 0 ]; then
             echo "Unity patch applies cleanly."
 
             git -C "$TEST_DIR" apply \
               "$GITHUB_WORKSPACE/unity-uapi7.patch"
 
             echo "UNITY_APPLY=SUCCESS" > port-result.txt
+
           else
             echo "Unity patch has conflicts. Generating reject files."
 
-            set +e
             git -C "$TEST_DIR" apply --reject \
               --whitespace=nowarn \
               "$GITHUB_WORKSPACE/unity-uapi7.patch" \
-              > unity-reject.log 2>&1
-            set -e
+              > unity-reject.log 2>&1 || true
 
             cat unity-reject.log
+
             echo "UNITY_APPLY=PARTIAL" > port-result.txt
           fi
 
@@ -179,40 +182,131 @@ jobs:
             "$TEST_DIR/uapi/supercall.h" \
             | tee uapi-version.log || true
 
-          echo "===== Reject files ====="
+          echo "===== Checking UID policy implementation ====="
 
-          find "$TEST_DIR" -name '*.rej' -print \
-            | tee rejected-files.txt
+          if [ -f "$TEST_DIR/kernel/policy/uid_policy.c" ]; then
+            echo "uid_policy.c exists"
+          else
+            echo "uid_policy.c is missing"
+          fi
 
-          echo "===== Modified files ====="
+          if [ -f "$TEST_DIR/kernel/policy/uid_policy.h" ]; then
+            echo "uid_policy.h exists"
+          else
+            echo "uid_policy.h is missing"
+          fi
 
-          git -C "$TEST_DIR" status --short \
-            | tee modified-files.txt
+          echo "===== Checking Unity build ====="
 
-          echo "===== Integration checks ====="
-
-          grep -n 'uid_policy' "$TEST_DIR/kernel/ksu.c" \
+          grep -n 'uid_policy' \
+            "$TEST_DIR/kernel/ksu.c" \
             | tee unity-build-check.log || true
+
+          echo "===== Checking Supercall dispatch ====="
 
           grep -n 'KSU_IOCTL_GET_UID_POLICY' \
             "$TEST_DIR/kernel/supercall/dispatch.c" \
             | tee dispatch-check.log || true
 
+          echo "===== Collecting rejected files ====="
+
+          find "$TEST_DIR" -type f -name '*.rej' \
+            | tee rejected-files.txt
+
+          echo "===== Collecting rejected hunk contents ====="
+
+          : > rejected-hunks.txt
+
+          while IFS= read -r -d '' file; do
+            {
+              echo
+              echo "========================================"
+              echo "FILE: ${file#"$TEST_DIR"/}"
+              echo "========================================"
+              cat "$file"
+            } >> rejected-hunks.txt
+          done < <(
+            find "$TEST_DIR" -type f -name '*.rej' -print0
+          )
+
+          cat rejected-hunks.txt
+
+          echo "===== Collecting modified files ====="
+
+          git -C "$TEST_DIR" status --short \
+            | tee modified-files.txt
+
+          echo "===== Collecting source snapshots ====="
+
+          FILES=(
+            kernel/include/uapi/supercall.h
+            kernel/ksu.c
+            kernel/manager/manager_identity.h
+            kernel/manager/throne_tracker.c
+            kernel/policy/allowlist.c
+            kernel/policy/allowlist.h
+            kernel/policy/uid_policy.c
+            kernel/policy/uid_policy.h
+            kernel/supercall/dispatch.c
+            uapi/supercall.h
+            manager/app/src/main/cpp/ksu.cc
+            manager/app/src/main/cpp/ksu.h
+            userspace/ksud/src/ksucalls.rs
+            userspace/ksud/src/unload.rs
+          )
+
+          for file in "${FILES[@]}"; do
+
+            if [ -f "$BASE_SNAPSHOT/$file" ]; then
+              mkdir -p "source-snapshot/base/$(dirname "$file")"
+              cp "$BASE_SNAPSHOT/$file" \
+                "source-snapshot/base/$file"
+            fi
+
+            if [ -f "$TEST_DIR/$file" ]; then
+              mkdir -p "source-snapshot/partial/$(dirname "$file")"
+              cp "$TEST_DIR/$file" \
+                "source-snapshot/partial/$file"
+            fi
+
+          done
+
+          echo "===== Generating final report ====="
+
           {
-            echo "# Combined UAPI7 port"
+            echo "# Combined UAPI7 port report"
+            echo
+            echo "Kernel: Linux 4.19.325"
+            echo "Kernel branch: $KERNEL_BRANCH"
+            echo "KernelSU tag: $KSU_TAG"
+            echo "Official UAPI7 commit: $UAPI7_COMMIT"
+            echo "Unity compatibility commit: $UNITY_COMMIT"
+            echo
             echo "Official userspace patch status: $OFFICIAL_STATUS"
             cat port-result.txt
             echo
             echo "## UAPI versions"
             cat uapi-version.log
             echo
+            echo "## Unity build check"
+            cat unity-build-check.log
+            echo
+            echo "## Dispatch check"
+            cat dispatch-check.log
+            echo
             echo "## Rejected files"
             cat rejected-files.txt
             echo
             echo "## Modified files"
             cat modified-files.txt
+            echo
+            echo "## Rejected hunk contents"
+            cat rejected-hunks.txt
           } > port-report.txt
 
+          echo "===== Port inspection finished ====="
+
+      # 6. 上传全部检查报告
       - name: Upload combined port report
         if: always()
         uses: actions/upload-artifact@v4
@@ -225,12 +319,12 @@ jobs:
             unity-reject.log
             uapi-version.log
             rejected-files.txt
+            rejected-hunks.txt
             modified-files.txt
             unity-build-check.log
             dispatch-check.log
             official-uapi7.patch
             unity-uapi7.patch
+            source-snapshot/**
           if-no-files-found: warn
           retention-days: 7
-
-      
