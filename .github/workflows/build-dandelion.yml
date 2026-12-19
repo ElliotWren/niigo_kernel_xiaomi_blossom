@@ -1,5 +1,5 @@
 
-name: Redmi 9A KernelSU UAPI7 Port Check
+name: Redmi 9A KernelSU UAPI7 Port Repair
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   inspect:
-    name: Inspect Linux 4.19.325 and KernelSU UAPI7
+    name: Repair and verify KernelSU UAPI7
     runs-on: ubuntu-22.04
     timeout-minutes: 30
 
@@ -20,13 +20,11 @@ jobs:
       UNITY_COMMIT: 86f62601a1584729797e72ca97edce5f0d4e9040
 
     steps:
-      # 1. 获取当前工作流仓库
       - name: Checkout workflow repository
         uses: actions/checkout@v4
         with:
           path: workflow
 
-      # 2. 下载 Redmi 9A 4.19.325 内核源码
       - name: Clone Redmi 9A kernel
         shell: bash
         run: |
@@ -65,7 +63,6 @@ jobs:
 
           echo "Kernel source verification passed."
 
-      # 3. 获取 xxKSU
       - name: Clone xxKSU
         shell: bash
         run: |
@@ -78,20 +75,9 @@ jobs:
             https://github.com/Najip/xxKSU.git \
             kernel/KernelSU
 
-          echo "===== KernelSU source version ====="
-
+          echo "===== KernelSU version ====="
           git -C kernel/KernelSU log -1 --oneline
 
-          grep -n 'KERNEL_SU_UAPI_VERSION' \
-            kernel/KernelSU/uapi/supercall.h
-
-          echo "===== Unity build structure ====="
-
-          grep -nE \
-            'unity build|policy/.*\.c|manager/.*\.c|supercall/.*\.c' \
-            kernel/KernelSU/kernel/ksu.c
-
-      # 4. 下载官方补丁与 Unity 兼容补丁
       - name: Download UAPI7 patches
         shell: bash
         run: |
@@ -105,65 +91,49 @@ jobs:
             -o unity-uapi7.patch \
             "https://github.com/doubledashdot/sKernelSU/commit/${UNITY_COMMIT}.patch"
 
-          echo "===== Official patch ====="
-          head -8 official-uapi7.patch
+          echo "Both patches downloaded."
 
-          echo "===== Unity compatibility patch ====="
-          head -8 unity-uapi7.patch
-
-      # 5. 测试组合移植
-      - name: Test combined UAPI7 port
+      - name: Apply and repair UAPI7
         shell: bash
         run: |
           set -uo pipefail
 
           KSU_DIR="$GITHUB_WORKSPACE/kernel/KernelSU"
           TEST_DIR="$RUNNER_TEMP/KernelSU-uapi7-test"
-          BASE_SNAPSHOT="$RUNNER_TEMP/KernelSU-base-snapshot"
+          BASE_DIR="$RUNNER_TEMP/KernelSU-base"
 
-          rm -rf "$TEST_DIR" "$BASE_SNAPSHOT"
+          rm -rf "$TEST_DIR" "$BASE_DIR"
 
           cp -a "$KSU_DIR" "$TEST_DIR"
-          cp -a "$KSU_DIR" "$BASE_SNAPSHOT"
+          cp -a "$KSU_DIR" "$BASE_DIR"
 
-          mkdir -p source-snapshot/base
-          mkdir -p source-snapshot/partial
+          echo "===== Apply official userspace patch ====="
 
-          echo "===== Applying official userspace changes ====="
-
-          if git -C "$TEST_DIR" apply --check --verbose \
+          if git -C "$TEST_DIR" apply --check \
             --exclude='kernel/**' \
-            "$GITHUB_WORKSPACE/official-uapi7.patch" \
-            > official-check.log 2>&1; then
-
-            echo "Official userspace patch check passed."
+            "$GITHUB_WORKSPACE/official-uapi7.patch"; then
 
             git -C "$TEST_DIR" apply \
               --exclude='kernel/**' \
               "$GITHUB_WORKSPACE/official-uapi7.patch"
 
-            OFFICIAL_STATUS=0
+            OFFICIAL_STATUS=SUCCESS
           else
-            echo "Official userspace patch check failed."
-            cat official-check.log
+            echo "Official userspace patch failed."
             exit 1
           fi
 
-          echo "===== Testing Unity-compatible kernel patch ====="
+          echo "===== Apply Unity compatibility patch ====="
 
-          if git -C "$TEST_DIR" apply --check --verbose \
-            "$GITHUB_WORKSPACE/unity-uapi7.patch" \
-            > unity-check.log 2>&1; then
-
-            echo "Unity patch applies cleanly."
+          if git -C "$TEST_DIR" apply --check \
+            "$GITHUB_WORKSPACE/unity-uapi7.patch"; then
 
             git -C "$TEST_DIR" apply \
               "$GITHUB_WORKSPACE/unity-uapi7.patch"
 
-            echo "UNITY_APPLY=SUCCESS" > port-result.txt
-
+            UNITY_STATUS=SUCCESS
           else
-            echo "Unity patch has conflicts. Generating reject files."
+            echo "Some Unity patch hunks need manual adaptation."
 
             git -C "$TEST_DIR" apply --reject \
               --whitespace=nowarn \
@@ -171,49 +141,187 @@ jobs:
               > unity-reject.log 2>&1 || true
 
             cat unity-reject.log
-
-            echo "UNITY_APPLY=PARTIAL" > port-result.txt
+            UNITY_STATUS=PARTIAL
           fi
 
-          echo "===== UAPI version checks ====="
+          echo "===== Repairing UAPI7 header ====="
 
-          grep -n 'KERNEL_SU_UAPI_VERSION' \
-            "$TEST_DIR/kernel/include/uapi/supercall.h" \
-            "$TEST_DIR/uapi/supercall.h" \
-            | tee uapi-version.log || true
+          set +e
 
-          echo "===== Checking UID policy implementation ====="
+          python3 - "$TEST_DIR" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
 
-          if [ -f "$TEST_DIR/kernel/policy/uid_policy.c" ]; then
-            echo "uid_policy.c exists"
-          else
-            echo "uid_policy.c is missing"
-          fi
+          root = Path(sys.argv[1])
 
-          if [ -f "$TEST_DIR/kernel/policy/uid_policy.h" ]; then
-            echo "uid_policy.h exists"
-          else
-            echo "uid_policy.h is missing"
-          fi
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
 
-          echo "===== Checking Unity build ====="
+          # A. Repair kernel UAPI ioctl definitions.
+          header = root / "kernel/include/uapi/supercall.h"
 
-          grep -n 'uid_policy' \
-            "$TEST_DIR/kernel/ksu.c" \
-            | tee unity-build-check.log || true
+          require(header.is_file(), f"Missing {header}")
 
-          echo "===== Checking Supercall dispatch ====="
+          text = header.read_text()
 
-          grep -n 'KSU_IOCTL_GET_UID_POLICY' \
-            "$TEST_DIR/kernel/supercall/dispatch.c" \
-            | tee dispatch-check.log || true
+          require(
+              re.search(
+                  r'(?m)^#define KERNEL_SU_UAPI_VERSION\s+7\s*$',
+                  text
+              ) is not None,
+              "Kernel UAPI version is not 7"
+          )
 
-          echo "===== Collecting rejected files ====="
+          required_structs = [
+              "struct ksu_uid_policy {",
+              "struct ksu_get_uid_policy_snapshot_cmd {",
+              "struct ksu_get_uid_policy_event_fd_cmd {",
+              "struct ksu_uid_policy_event {",
+          ]
 
-          find "$TEST_DIR" -type f -name '*.rej' \
+          for item in required_structs:
+              require(item in text, f"Missing structure: {item}")
+
+          ioctl_definitions = [
+              "#define KSU_IOCTL_GET_UID_POLICY_SNAPSHOT "
+              "_IOWR('K', 24, struct ksu_get_uid_policy_snapshot_cmd)",
+
+              "#define KSU_IOCTL_GET_UID_POLICY_EVENT_FD "
+              "_IOW('K', 25, struct ksu_get_uid_policy_event_fd_cmd)",
+          ]
+
+          anchor = re.search(
+              r"(?m)^#define KSU_IOCTL_LOOKUP_SYMBOLS[^\n]*$",
+              text
+          )
+
+          require(anchor is not None, "Cannot find LOOKUP_SYMBOLS definition")
+
+          missing = [
+              item for item in ioctl_definitions
+              if item not in text
+          ]
+
+          if missing:
+              text = (
+                  text[:anchor.end()]
+                  + "\n"
+                  + "\n".join(missing)
+                  + text[anchor.end():]
+              )
+
+          for name in [
+              "KSU_IOCTL_GET_UID_POLICY_SNAPSHOT",
+              "KSU_IOCTL_GET_UID_POLICY_EVENT_FD",
+          ]:
+              count = len(re.findall(
+                  rf"(?m)^#define {name}\b",
+                  text
+              ))
+              require(count == 1, f"{name} definition count is {count}")
+
+          header.write_text(text)
+
+          print("Kernel UAPI ioctl definitions repaired.")
+
+          # B. Repair the shared UID policy mutex.
+          allowlist = root / "kernel/policy/allowlist.c"
+
+          require(allowlist.is_file(), f"Missing {allowlist}")
+
+          text = allowlist.read_text()
+
+          old = "guarded_mutex_lock(&allowlist_mutex);"
+          new = "guarded_mutex_lock(&ksu_uid_policy_mutex);"
+
+          count = text.count(old)
+
+          if count == 1:
+              text = text.replace(old, new, 1)
+              allowlist.write_text(text)
+          elif count == 0 and new in text:
+              print("Shared mutex already repaired.")
+          else:
+              raise RuntimeError(
+                  f"Unexpected mutex state: old occurrences={count}"
+              )
+
+          require(
+              "allowlist_mutex" not in text,
+              "Old allowlist_mutex references remain"
+          )
+
+          print("Shared UID policy mutex repaired.")
+
+          # C. Verify shared mutex declaration and definition.
+          policy_header = root / "kernel/policy/uid_policy.h"
+          policy_source = root / "kernel/policy/uid_policy.c"
+
+          require(policy_header.is_file(), "uid_policy.h missing")
+          require(policy_source.is_file(), "uid_policy.c missing")
+
+          require(
+              "extern struct mutex ksu_uid_policy_mutex;" in
+              policy_header.read_text(),
+              "Shared mutex declaration missing"
+          )
+
+          require(
+              "DEFINE_MUTEX(ksu_uid_policy_mutex);" in
+              policy_source.read_text(),
+              "Shared mutex definition missing"
+          )
+
+          # D. Verify Unity build integration.
+          ksu = root / "kernel/ksu.c"
+          ksu_text = ksu.read_text()
+
+          for item in [
+              '#include "policy/uid_policy.h"',
+              '#include "policy/uid_policy.c"',
+          ]:
+              require(item in ksu_text, f"Missing Unity entry: {item}")
+
+          # E. Verify Supercall implementation.
+          dispatch = root / "kernel/supercall/dispatch.c"
+          dispatch_text = dispatch.read_text()
+
+          for item in [
+              "KSU_IOCTL_GET_UID_POLICY_SNAPSHOT",
+              "KSU_IOCTL_GET_UID_POLICY_EVENT_FD",
+              "ksu_uid_policy_get_snapshot",
+              "ksu_uid_policy_get_event_fd",
+          ]:
+              require(item in dispatch_text, f"Missing dispatch entry: {item}")
+
+          print("Unity build and Supercall checks passed.")
+
+          # F. Verify userspace UAPI version.
+          userspace_header = root / "uapi/supercall.h"
+
+          require(userspace_header.is_file(), "Userspace UAPI header missing")
+
+          require(
+              re.search(
+                  r'KERNEL_SU_UAPI_VERSION\s*=\s*7',
+                  userspace_header.read_text()
+              ) is not None,
+              "Userspace UAPI version is not 7"
+          )
+
+          print("Userspace UAPI version verified.")
+          print("All UAPI7 repairs passed.")
+          PY
+
+          REPAIR_STATUS=$?
+          set -e
+
+          echo "===== Collecting rejected hunks ====="
+
+          find "$TEST_DIR" -type f -name '*.rej' -print \
             | tee rejected-files.txt
-
-          echo "===== Collecting rejected hunk contents ====="
 
           : > rejected-hunks.txt
 
@@ -229,52 +337,49 @@ jobs:
             find "$TEST_DIR" -type f -name '*.rej' -print0
           )
 
-          cat rejected-hunks.txt
-
-          echo "===== Collecting modified files ====="
+          echo "===== Collecting source status ====="
 
           git -C "$TEST_DIR" status --short \
             | tee modified-files.txt
 
-          echo "===== Collecting source snapshots ====="
+          echo "===== Generating patch and source archive ====="
 
-          FILES=(
-            kernel/include/uapi/supercall.h
-            kernel/ksu.c
-            kernel/manager/manager_identity.h
-            kernel/manager/throne_tracker.c
-            kernel/policy/allowlist.c
-            kernel/policy/allowlist.h
-            kernel/policy/uid_policy.c
-            kernel/policy/uid_policy.h
-            kernel/supercall/dispatch.c
-            uapi/supercall.h
-            manager/app/src/main/cpp/ksu.cc
-            manager/app/src/main/cpp/ksu.h
-            userspace/ksud/src/ksucalls.rs
-            userspace/ksud/src/unload.rs
-          )
+          if [ "$REPAIR_STATUS" -eq 0 ]; then
 
-          for file in "${FILES[@]}"; do
+            # Reject files are obsolete after the verified repairs.
+            rm -f \
+              "$TEST_DIR/kernel/include/uapi/supercall.h.rej" \
+              "$TEST_DIR/kernel/policy/allowlist.c.rej"
 
-            if [ -f "$BASE_SNAPSHOT/$file" ]; then
-              mkdir -p "source-snapshot/base/$(dirname "$file")"
-              cp "$BASE_SNAPSHOT/$file" \
-                "source-snapshot/base/$file"
+            REMAINING="$(find "$TEST_DIR" -type f -name '*.rej' -print)"
+
+            if [ -n "$REMAINING" ]; then
+              echo "$REMAINING"
+              echo "Unexpected reject files remain."
+              REPAIR_STATUS=1
             fi
+          fi
 
-            if [ -f "$TEST_DIR/$file" ]; then
-              mkdir -p "source-snapshot/partial/$(dirname "$file")"
-              cp "$TEST_DIR/$file" \
-                "source-snapshot/partial/$file"
-            fi
+          if [ "$REPAIR_STATUS" -eq 0 ]; then
+            git -C "$TEST_DIR" add -N \
+              kernel/policy/uid_policy.c \
+              kernel/policy/uid_policy.h
 
-          done
+            git -C "$TEST_DIR" diff --binary \
+              > "$GITHUB_WORKSPACE/ksu-uapi7-port.patch"
 
-          echo "===== Generating final report ====="
+            tar \
+              --exclude='.git' \
+              -czf "$GITHUB_WORKSPACE/KernelSU-UAPI7-source.tar.gz" \
+              -C "$TEST_DIR" .
+
+            echo "REPAIR_STATUS=SUCCESS" > manual-fix.log
+          else
+            echo "REPAIR_STATUS=FAILED" > manual-fix.log
+          fi
 
           {
-            echo "# Combined UAPI7 port report"
+            echo "# Redmi 9A KernelSU UAPI7 repair report"
             echo
             echo "Kernel: Linux 4.19.325"
             echo "Kernel branch: $KERNEL_BRANCH"
@@ -282,49 +387,41 @@ jobs:
             echo "Official UAPI7 commit: $UAPI7_COMMIT"
             echo "Unity compatibility commit: $UNITY_COMMIT"
             echo
-            echo "Official userspace patch status: $OFFICIAL_STATUS"
-            cat port-result.txt
+            echo "Official patch: $OFFICIAL_STATUS"
+            echo "Unity patch: $UNITY_STATUS"
+            cat manual-fix.log
             echo
-            echo "## UAPI versions"
-            cat uapi-version.log
-            echo
-            echo "## Unity build check"
-            cat unity-build-check.log
-            echo
-            echo "## Dispatch check"
-            cat dispatch-check.log
-            echo
-            echo "## Rejected files"
-            cat rejected-files.txt
+            echo "## Remaining reject files"
+            find "$TEST_DIR" -type f -name '*.rej' -print || true
             echo
             echo "## Modified files"
             cat modified-files.txt
             echo
-            echo "## Rejected hunk contents"
+            echo "## Rejected hunks"
             cat rejected-hunks.txt
           } > port-report.txt
 
-          echo "===== Port inspection finished ====="
+          cat port-report.txt
 
-      # 6. 上传全部检查报告
-      - name: Upload combined port report
+          if [ "$REPAIR_STATUS" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Upload UAPI7 repair report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Redmi9A-UAPI7-Combined-Port
+          name: Redmi9A-UAPI7-Repaired-Source
           path: |
             port-report.txt
-            official-check.log
-            unity-check.log
-            unity-reject.log
-            uapi-version.log
+            manual-fix.log
             rejected-files.txt
             rejected-hunks.txt
             modified-files.txt
-            unity-build-check.log
-            dispatch-check.log
+            unity-reject.log
             official-uapi7.patch
             unity-uapi7.patch
-            source-snapshot/**
+            ksu-uapi7-port.patch
+            KernelSU-UAPI7-source.tar.gz
           if-no-files-found: warn
           retention-days: 7
