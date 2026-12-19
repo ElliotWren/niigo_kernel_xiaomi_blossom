@@ -21,6 +21,9 @@ jobs:
     steps:
       - name: Checkout workflow repository
         uses: actions/checkout@v4
+        with:
+          path: workflow
+        
 
       - name: Clone Redmi 9A kernel
         shell: bash
