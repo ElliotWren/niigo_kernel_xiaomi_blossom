@@ -84,93 +84,153 @@ jobs:
             'unity build|policy/.*\.c|manager/.*\.c|supercall/.*\.c' \
             kernel/KernelSU/kernel/ksu.c
 
-      - name: Download official UAPI7 patch
+      
+      - name: Download UAPI7 patches
         shell: bash
         run: |
           set -euo pipefail
 
           curl -fL --retry 3 \
-            -o uapi7.patch \
-            "https://github.com/tiann/KernelSU/commit/${UAPI7_COMMIT}.patch"
+            -o official-uapi7.patch \
+            "https://github.com/tiann/KernelSU/commit/825a389b6880bfdd483ab80e2d5949d0456162e0.patch"
 
-          echo "===== Patch information ====="
-          head -25 uapi7.patch
+          curl -fL --retry 3 \
+            -o unity-uapi7.patch \
+            "https://github.com/doubledashdot/sKernelSU/commit/86f62601a1584729797e72ca97edce5f0d4e9040.patch"
 
-      - name: Test UAPI7 patch compatibility
+          echo "===== Official patch ====="
+          head -8 official-uapi7.patch
+
+          echo "===== Unity compatibility patch ====="
+          head -8 unity-uapi7.patch
+
+
+      
+      - name: Test combined UAPI7 port
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
 
           KSU_DIR="$GITHUB_WORKSPACE/kernel/KernelSU"
-          TEST_DIR="$RUNNER_TEMP/KernelSU-apply-test"
+          TEST_DIR="$RUNNER_TEMP/KernelSU-uapi7-test"
 
+          rm -rf "$TEST_DIR"
           cp -a "$KSU_DIR" "$TEST_DIR"
 
-          echo "===== Checking patch compatibility ====="
+          echo "===== Applying official userspace changes ====="
 
           set +e
           git -C "$TEST_DIR" apply --check --verbose \
-            "$GITHUB_WORKSPACE/uapi7.patch" \
-            > "$GITHUB_WORKSPACE/apply-check.log" 2>&1
-          CHECK_STATUS=$?
+            --exclude='kernel/**' \
+            "$GITHUB_WORKSPACE/official-uapi7.patch" \
+            > official-check.log 2>&1
+
+          OFFICIAL_STATUS=$?
           set -e
 
-          cat "$GITHUB_WORKSPACE/apply-check.log"
+          cat official-check.log
 
-          echo "Patch check exit code: $CHECK_STATUS"
+          if [ "$OFFICIAL_STATUS" -ne 0 ]; then
+            echo "Official userspace patch failed."
+            exit 1
+          fi
 
-          echo "===== Testing partial application ====="
+          git -C "$TEST_DIR" apply \
+            --exclude='kernel/**' \
+            "$GITHUB_WORKSPACE/official-uapi7.patch"
+
+          echo "===== Testing unity-compatible kernel patch ====="
 
           set +e
-          git -C "$TEST_DIR" apply --reject \
-            --whitespace=nowarn \
-            "$GITHUB_WORKSPACE/uapi7.patch" \
-            > "$GITHUB_WORKSPACE/apply-reject.log" 2>&1
-          APPLY_STATUS=$?
+          git -C "$TEST_DIR" apply --check --verbose \
+            "$GITHUB_WORKSPACE/unity-uapi7.patch" \
+            > unity-check.log 2>&1
+
+          UNITY_STATUS=$?
           set -e
 
-          cat "$GITHUB_WORKSPACE/apply-reject.log"
+          cat unity-check.log
 
-          echo "Partial application exit code: $APPLY_STATUS"
+          if [ "$UNITY_STATUS" -eq 0 ]; then
+            echo "Unity patch applies cleanly."
 
-          echo "===== Rejected hunks ====="
+            git -C "$TEST_DIR" apply \
+              "$GITHUB_WORKSPACE/unity-uapi7.patch"
+
+            echo "UNITY_APPLY=SUCCESS" > port-result.txt
+          else
+            echo "Unity patch has conflicts. Generating reject files."
+
+            set +e
+            git -C "$TEST_DIR" apply --reject \
+              --whitespace=nowarn \
+              "$GITHUB_WORKSPACE/unity-uapi7.patch" \
+              > unity-reject.log 2>&1
+            set -e
+
+            cat unity-reject.log
+            echo "UNITY_APPLY=PARTIAL" > port-result.txt
+          fi
+
+          echo "===== UAPI version checks ====="
+
+          grep -n 'KERNEL_SU_UAPI_VERSION' \
+            "$TEST_DIR/kernel/include/uapi/supercall.h" \
+            "$TEST_DIR/uapi/supercall.h" \
+            | tee uapi-version.log || true
+
+          echo "===== Reject files ====="
 
           find "$TEST_DIR" -name '*.rej' -print \
-            | tee "$GITHUB_WORKSPACE/rejected-files.txt"
+            | tee rejected-files.txt
 
           echo "===== Modified files ====="
 
           git -C "$TEST_DIR" status --short \
-            | tee "$GITHUB_WORKSPACE/modified-files.txt"
+            | tee modified-files.txt
+
+          echo "===== Integration checks ====="
+
+          grep -n 'uid_policy' "$TEST_DIR/kernel/ksu.c" \
+            | tee unity-build-check.log || true
+
+          grep -n 'KSU_IOCTL_GET_UID_POLICY' \
+            "$TEST_DIR/kernel/supercall/dispatch.c" \
+            | tee dispatch-check.log || true
 
           {
-            echo "# Redmi 9A KernelSU UAPI7 port report"
+            echo "# Combined UAPI7 port"
+            echo "Official userspace patch status: $OFFICIAL_STATUS"
+            cat port-result.txt
             echo
-            echo "Kernel: Linux 4.19.325"
-            echo "Kernel branch: $KERNEL_BRANCH"
-            echo "KernelSU tag: $KSU_TAG"
-            echo "UAPI7 commit: $UAPI7_COMMIT"
-            echo
-            echo "Patch check exit code: $CHECK_STATUS"
-            echo "Partial application exit code: $APPLY_STATUS"
+            echo "## UAPI versions"
+            cat uapi-version.log
             echo
             echo "## Rejected files"
-            cat "$GITHUB_WORKSPACE/rejected-files.txt"
+            cat rejected-files.txt
             echo
             echo "## Modified files"
-            cat "$GITHUB_WORKSPACE/modified-files.txt"
-          } | tee "$GITHUB_WORKSPACE/port-report.txt"
+            cat modified-files.txt
+          } > port-report.txt
 
-      - name: Upload inspection report
+      - name: Upload combined port report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Redmi9A-UAPI7-Port-Inspection
+          name: Redmi9A-UAPI7-Combined-Port
           path: |
             port-report.txt
-            apply-check.log
-            apply-reject.log
+            official-check.log
+            unity-check.log
+            unity-reject.log
+            uapi-version.log
             rejected-files.txt
             modified-files.txt
-            uapi7.patch
-          if-no-files-found: error
+            unity-build-check.log
+            dispatch-check.log
+            official-uapi7.patch
+            unity-uapi7.patch
+          if-no-files-found: warn
           retention-days: 7
+
+      
