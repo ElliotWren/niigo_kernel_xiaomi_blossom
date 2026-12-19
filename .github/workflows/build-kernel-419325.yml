@@ -1,0 +1,368 @@
+
+name: Build Redmi 9A Kernel 4.19.325 UAPI7
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    name: Build blossom kernel
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    env:
+      KERNEL_BRANCH: niigo_yoka
+      REPAIR_RUN_ID: "50523938521"
+
+    steps:
+      # 1. 安装工具链和编译依赖
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            bc \
+            bison \
+            build-essential \
+            ccache \
+            clang \
+            llvm \
+            lld \
+            libpolly-14-dev \
+            cpio \
+            curl \
+            device-tree-compiler \
+            flex \
+            gawk \
+            git \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu \
+            binutils-arm-linux-gnueabi \
+            libelf-dev \
+            libncurses-dev \
+            libssl-dev \
+            libxml2-utils \
+            lz4 \
+            perl \
+            python3 \
+            python-is-python3 \
+            rsync \
+            unzip \
+            wget \
+            zip \
+            zlib1g-dev
+
+          echo "===== Clang ====="
+          clang --version
+
+          echo "===== Cross compilers ====="
+          aarch64-linux-gnu-ld --version
+          arm-linux-gnueabi-ld --version
+
+      # 2. 获取 4.19.325 内核源码
+      - name: Clone kernel source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone \
+            --depth 1 \
+            --single-branch \
+            --branch "$KERNEL_BRANCH" \
+            https://github.com/jonjeexe/niigo_kernel_xiaomi_blossom.git \
+            kernel
+
+          cd kernel
+
+          echo "===== Kernel version ====="
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+
+          grep -q '^VERSION = 4' Makefile
+          grep -q '^PATCHLEVEL = 19' Makefile
+          grep -q '^SUBLEVEL = 325' Makefile
+
+          echo "===== Device config ====="
+
+          grep -E \
+            'CONFIG_LOCALVERSION=|CONFIG_ARCH_MEDIATEK=|CONFIG_MACH_MT6765=|CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE|CONFIG_ARCH_MTK_PROJECT=' \
+            arch/arm64/configs/blossom_defconfig
+
+          git log -1 --oneline
+
+      # 3. 下载之前成功修复的 KernelSU 源码
+      - name: Download repaired KernelSU source
+        uses: actions/download-artifact@v4
+        with:
+          name: Redmi9A-UAPI7-Repaired-Source
+          path: ${{ runner.temp }}/repaired-ksu
+          repository: ${{ github.repository }}
+          run-id: 50523938521
+          github-token: ${{ github.token }}
+
+      # 4. 解压并检查 KernelSU
+      - name: Extract repaired KernelSU
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          KERNEL_DIR="$GITHUB_WORKSPACE/kernel"
+          KSU_DIR="$KERNEL_DIR/KernelSU"
+
+          ARCHIVE="$(find "$RUNNER_TEMP/repaired-ksu" \
+            -type f \
+            -name 'KernelSU-UAPI7-source.tar.gz' \
+            -print -quit)"
+
+          if [ -z "$ARCHIVE" ]; then
+            echo "Repaired KernelSU archive not found."
+            find "$RUNNER_TEMP/repaired-ksu" -type f
+            exit 1
+          fi
+
+          mkdir -p "$KSU_DIR"
+
+          tar -xzf "$ARCHIVE" -C "$KSU_DIR"
+
+          echo "===== Verify KernelSU source ====="
+
+          test -f "$KSU_DIR/kernel/Makefile"
+          test -f "$KSU_DIR/kernel/ksu.c"
+          test -f "$KSU_DIR/kernel/policy/uid_policy.c"
+          test -f "$KSU_DIR/kernel/policy/uid_policy.h"
+
+          grep -q \
+            'KSU_IOCTL_GET_UID_POLICY_SNAPSHOT' \
+            "$KSU_DIR/kernel/supercall/dispatch.c"
+
+          grep -q \
+            'KSU_IOCTL_GET_UID_POLICY_EVENT_FD' \
+            "$KSU_DIR/kernel/supercall/dispatch.c"
+
+          grep -q \
+            'KERNEL_SU_UAPI_VERSION 7' \
+            "$KSU_DIR/kernel/include/uapi/supercall.h"
+
+          if find "$KSU_DIR" -name '*.rej' | grep -q .; then
+            echo "Rejected patch files remain."
+            find "$KSU_DIR" -name '*.rej'
+            exit 1
+          fi
+
+          echo "KernelSU UAPI 7 source verified."
+
+      # 5. 将 KernelSU 接入 Linux 内核
+      - name: Integrate KernelSU into kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd kernel
+
+          test -f KernelSU/kernel/Kconfig
+          test -f KernelSU/kernel/Makefile
+
+          echo "===== Create KernelSU driver link ====="
+
+          ln -sfn \
+            "$(realpath --relative-to="$PWD/drivers" "$PWD/KernelSU/kernel")" \
+            drivers/kernelsu
+
+          echo "===== Update drivers Makefile ====="
+
+          if ! grep -qF \
+            'obj-$(CONFIG_KSU) += kernelsu/' \
+            drivers/Makefile; then
+
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' \
+              >> drivers/Makefile
+          fi
+
+          echo "===== Update drivers Kconfig ====="
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("drivers/Kconfig")
+          text = p.read_text()
+
+          entry = 'source "drivers/kernelsu/Kconfig"'
+
+          if entry not in text:
+              matches = list(
+                  re.finditer(r"(?m)^endmenu\s*$", text)
+              )
+
+              if not matches:
+                  raise SystemExit("Cannot find drivers/Kconfig endmenu")
+
+              pos = matches[-1].start()
+              text = text[:pos] + entry + "\n" + text[pos:]
+              p.write_text(text)
+
+          print("KernelSU Kconfig integrated.")
+          PY
+
+          echo "===== Verify integration ====="
+
+          grep -n 'kernelsu' drivers/Makefile
+          grep -n 'drivers/kernelsu/Kconfig' drivers/Kconfig
+
+      # 6. 生成 blossom_defconfig
+      - name: Configure kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd kernel
+
+          MAKE_ARGS=(
+            ARCH=arm64
+            SUBARCH=arm64
+            O=out
+            CC=clang
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-
+          )
+
+          make "${MAKE_ARGS[@]}" blossom_defconfig
+
+          echo "===== Enable KernelSU and required features ====="
+
+          scripts/config --file out/.config \
+            -e SECURITY \
+            -e SECURITY_NETWORK \
+            -e NET \
+            -e INET \
+            -e SECURITY_SELINUX \
+            -e DEFAULT_SECURITY_SELINUX \
+            -e KSU \
+            -e KPROBES \
+            -e MODULES \
+            -e MODVERSIONS \
+            -e THREAD_INFO_IN_TASK
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "===== Verify final config ====="
+
+          for option in \
+            CONFIG_SECURITY \
+            CONFIG_SECURITY_NETWORK \
+            CONFIG_SECURITY_SELINUX \
+            CONFIG_DEFAULT_SECURITY_SELINUX \
+            CONFIG_KSU \
+            CONFIG_KPROBES \
+            CONFIG_MODULES \
+            CONFIG_MODVERSIONS \
+            CONFIG_THREAD_INFO_IN_TASK \
+            CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE
+          do
+            grep -q "^${option}=y$" out/.config || {
+              echo "Required config missing: $option"
+              exit 1
+            }
+          done
+
+          grep -E \
+            '^CONFIG_(SECURITY|SECURITY_NETWORK|SECURITY_SELINUX|DEFAULT_SECURITY_SELINUX|KSU|KPROBES|MODULES|MODVERSIONS|THREAD_INFO_IN_TASK|BUILD_ARM64_APPENDED_DTB_IMAGE)=y$' \
+            out/.config
+
+          echo "Kernel config verification passed."
+
+      # 7. 编译内核
+      - name: Compile Image.gz-dtb
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd kernel
+
+          MAKE_ARGS=(
+            ARCH=arm64
+            SUBARCH=arm64
+            O=out
+            CC=clang
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-
+          )
+
+          echo "===== Start kernel compilation ====="
+
+          make "${MAKE_ARGS[@]}" \
+            -j"$(nproc)" \
+            Image.gz-dtb \
+            2>&1 | tee "$GITHUB_WORKSPACE/kernel-build.log"
+
+          echo "===== Verify kernel image ====="
+
+          IMAGE="out/arch/arm64/boot/Image.gz-dtb"
+
+          test -s "$IMAGE"
+
+          file "$IMAGE"
+          ls -lh "$IMAGE"
+          sha256sum "$IMAGE"
+
+          {
+            echo "Device: Redmi 9A (dandelion)"
+            echo "Platform: MT6765"
+            echo "Kernel: Linux 4.19.325"
+            echo "KernelSU UAPI: 7"
+            echo "Kernel branch: $KERNEL_BRANCH"
+            echo
+            echo "Compiler:"
+            clang --version
+            echo
+            echo "Kernel config:"
+            grep -E \
+              '^CONFIG_(KSU|KPROBES|MODULES|MODVERSIONS|SECURITY_SELINUX)=y$' \
+              out/.config
+            echo
+            echo "Image:"
+            ls -lh "$IMAGE"
+            sha256sum "$IMAGE"
+          } > "$GITHUB_WORKSPACE/build-info.txt"
+
+      # 8. 上传内核镜像
+      - name: Upload compiled kernel
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Redmi9A-Kernel-4.19.325-UAPI7
+          path: |
+            kernel/out/arch/arm64/boot/Image.gz-dtb
+            kernel/out/arch/arm64/boot/Image.gz
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/.config
+            kernel/out/System.map
+            kernel-build.log
+            build-info.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      # 9. 即使编译失败，也保留诊断日志
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Redmi9A-Kernel-Build-Diagnostics
+          path: |
+            kernel-build.log
+            kernel-config.log
+            kernel/out/.config
+            build-info.txt
+          if-no-files-found: warn
+          retention-days: 7
