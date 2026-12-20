@@ -3,6 +3,9 @@ name: Redmi 9A KernelSU UAPI7 Port Repair
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - ksusync/v3.3.2-full-port
 
 permissions:
   contents: read
