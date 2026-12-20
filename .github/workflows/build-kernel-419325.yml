@@ -153,6 +153,84 @@ jobs:
 
           echo "KernelSU UAPI 7 source verified."
 
+      - name: Add KernelSU reboot hook
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          KSU_DIR="$GITHUB_WORKSPACE/kernel/KernelSU"
+          REBOOT_C="$GITHUB_WORKSPACE/kernel/kernel/reboot.c"
+
+          echo "===== Verify KernelSU reboot handler ====="
+
+          grep -R -n \
+            'int ksu_handle_sys_reboot' \
+            "$KSU_DIR/kernel"
+
+          echo "===== Apply reboot hook ====="
+
+          python3 - "$REBOOT_C" <<'PY'
+          from pathlib import Path
+          import sys
+          import re
+
+          path = Path(sys.argv[1])
+          text = path.read_text()
+
+          declaration = """#ifdef CONFIG_KSU
+          extern int ksu_handle_sys_reboot(int magic1, int magic2,
+                  unsigned int cmd, void __user **arg);
+          #endif
+
+          """
+
+          signature = re.compile(
+              r'(?m)^SYSCALL_DEFINE4\(reboot, int, magic1, '
+              r'int, magic2, unsigned int, cmd,\n'
+              r'\s+void __user \*, arg\)\s*\{'
+          )
+
+          match = signature.search(text)
+          if not match:
+              raise SystemExit("ERROR: reboot syscall not found")
+
+          if "extern int ksu_handle_sys_reboot" not in text:
+              text = text[:match.start()] + declaration + text[match.start():]
+
+          match = signature.search(text)
+          end = text.find("\n}", match.end())
+          if end < 0:
+              raise SystemExit("ERROR: reboot function end not found")
+
+          body = text[match.end():end]
+
+          call = """#ifdef CONFIG_KSU
+              ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
+          #endif
+          """
+
+          if "ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);" not in body:
+              ret = re.search(r'(?m)^\tint ret = 0;\n', body)
+              if not ret:
+                  raise SystemExit("ERROR: ret declaration not found")
+              pos = match.end() + ret.end()
+              text = text[:pos] + call + text[pos:]
+
+          if text.count("extern int ksu_handle_sys_reboot") != 1:
+              raise SystemExit("ERROR: declaration verification failed")
+
+          if text.count("ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);") != 1:
+              raise SystemExit("ERROR: hook verification failed")
+
+          path.write_text(text)
+          print("KernelSU reboot hook successfully added.")
+          PY
+
+          echo "===== Verify patched source ====="
+
+          grep -n -A5 -B5 \
+            'ksu_handle_sys_reboot' "$REBOOT_C"
+
       - name: Integrate KernelSU into kernel
         shell: bash
         run: |
