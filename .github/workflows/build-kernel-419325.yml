@@ -378,6 +378,30 @@ jobs:
           grep -n 'kernelsu' drivers/Makefile
           grep -n 'drivers/kernelsu/Kconfig' drivers/Kconfig
 
+      - name: Integrate NoMount kernel support
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd kernel
+
+          curl -fsSL \
+            https://raw.githubusercontent.com/maxsteeel/nomount/v2.4.0/kernel/setup.sh \
+            -o "$RUNNER_TEMP/nomount-setup.sh"
+
+          sh "$RUNNER_TEMP/nomount-setup.sh" v2.4.0
+
+          echo "===== Verify NoMount integration ====="
+
+          test -f fs/nomount/nomount.c
+          test -f fs/nomount/Kconfig
+          test -f fs/nomount/Makefile
+
+          grep -n 'nomount' fs/Makefile
+          grep -n 'fs/nomount/Kconfig' fs/Kconfig
+
+          git -C NoMount describe --tags --always
+
       - name: Configure kernel
         shell: bash
         run: |
@@ -408,6 +432,7 @@ jobs:
             -e SECURITY_SELINUX \
             -e DEFAULT_SECURITY_SELINUX \
             -e KSU \
+            -e NOMOUNT \
             -e KPROBES \
             -e MODULES \
             -e MODVERSIONS \
@@ -423,6 +448,7 @@ jobs:
             CONFIG_SECURITY_SELINUX \
             CONFIG_DEFAULT_SECURITY_SELINUX \
             CONFIG_KSU \
+            CONFIG_NOMOUNT \
             CONFIG_KPROBES \
             CONFIG_MODULES \
             CONFIG_MODVERSIONS \
@@ -436,7 +462,7 @@ jobs:
           done
 
           grep -E \
-            '^CONFIG_(SECURITY|SECURITY_NETWORK|SECURITY_SELINUX|DEFAULT_SECURITY_SELINUX|KSU|KPROBES|MODULES|MODVERSIONS|THREAD_INFO_IN_TASK|BUILD_ARM64_APPENDED_DTB_IMAGE)=y$' \
+            '^CONFIG_(SECURITY|SECURITY_NETWORK|SECURITY_SELINUX|DEFAULT_SECURITY_SELINUX|KSU|NOMOUNT|KPROBES|MODULES|MODVERSIONS|THREAD_INFO_IN_TASK|BUILD_ARM64_APPENDED_DTB_IMAGE)=y$' \
             out/.config
 
           cp out/.config "$GITHUB_WORKSPACE/kernel-config.log"
@@ -483,6 +509,18 @@ jobs:
 
           echo "Compiled KernelSU version 32767 verified."
 
+          echo "===== Verify compiled NoMount driver ====="
+
+          NOMOUNT_OBJECT="out/fs/nomount/nomount.o"
+
+          test -s "$NOMOUNT_OBJECT"
+
+          nm "$NOMOUNT_OBJECT" | grep -q ' nomount_'
+
+          grep -q '^CONFIG_NOMOUNT=y$' out/.config
+
+          echo "Compiled NoMount driver verified."
+
           echo "===== Verify kernel image ====="
 
           IMAGE="out/arch/arm64/boot/Image.gz-dtb"
@@ -503,6 +541,7 @@ jobs:
             echo "Official UID policy commit: 825a389b6880bfdd483ab80e2d5949d0456162e0"
             echo "Unity compatibility commit: 86f62601a1584729797e72ca97edce5f0d4e9040"
             echo "xxKSU base: v3.3.1-xx-20261207-42423a37"
+            echo "NoMount: v2.4.0 (built-in, CONFIG_NOMOUNT=y)"
             echo "Kernel branch: $KERNEL_BRANCH"
             echo
             echo "Compiler:"
@@ -510,7 +549,7 @@ jobs:
             echo
             echo "Kernel config:"
             grep -E \
-              '^CONFIG_(KSU|KPROBES|MODULES|MODVERSIONS|SECURITY_SELINUX)=y$' \
+              '^CONFIG_(KSU|NOMOUNT|KPROBES|MODULES|MODVERSIONS|SECURITY_SELINUX)=y$' \
               out/.config
             echo
             echo "Image:"
