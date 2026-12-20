@@ -38,3 +38,6 @@ xxKSU-specific package observer, manager extensions, kernel hooks, and local reb
 2. build-kernel-419325.yml selects the latest successful source-preparation run from this branch.
 3. The build changes the compile-time KernelSU version to 32767 and verifies the compiled object string.
 4. The kernel image must compile successfully before any device flash.
+
+
+The source preparation workflow dispatches the kernel compile workflow only after a successful source archive upload.
