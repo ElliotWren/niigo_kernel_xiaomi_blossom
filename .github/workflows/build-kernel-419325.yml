@@ -8,6 +8,10 @@ permissions:
   contents: read
   actions: read
 
+concurrency:
+  group: redmi9a-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Build blossom kernel
