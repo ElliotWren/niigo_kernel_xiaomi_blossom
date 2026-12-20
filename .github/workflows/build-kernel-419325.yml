@@ -464,6 +464,21 @@ jobs:
             Image.gz-dtb \
             2>&1 | tee "$GITHUB_WORKSPACE/kernel-build.log"
 
+          echo "===== Verify compiled KernelSU version ====="
+
+          KSU_OBJECT="out/drivers/kernelsu/kernelsu.o"
+
+          test -s "$KSU_OBJECT"
+
+          if ! strings "$KSU_OBJECT" | grep -Fq \
+            "welcome to KernelSU version 32767"; then
+            echo "ERROR: compiled KernelSU object does not report version 32767"
+            strings "$KSU_OBJECT" | grep -F "welcome to KernelSU version" || true
+            exit 1
+          fi
+
+          echo "Compiled KernelSU version 32767 verified."
+
           echo "===== Verify kernel image ====="
 
           IMAGE="out/arch/arm64/boot/Image.gz-dtb"
@@ -478,7 +493,12 @@ jobs:
             echo "Device: Redmi 9A (dandelion)"
             echo "Platform: MT6765"
             echo "Kernel: Linux 4.19.325"
+            echo "KernelSU: v3.3.2"
+            echo "KernelSU version: 32767"
             echo "KernelSU UAPI: 7"
+            echo "Official UID policy commit: 825a389b6880bfdd483ab80e2d5949d0456162e0"
+            echo "Unity compatibility commit: 86f62601a1584729797e72ca97edce5f0d4e9040"
+            echo "xxKSU base: v3.3.1-xx-20261207-42423a37"
             echo "Kernel branch: $KERNEL_BRANCH"
             echo
             echo "Compiler:"
