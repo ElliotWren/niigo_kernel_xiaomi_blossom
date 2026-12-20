@@ -231,6 +231,25 @@ jobs:
           grep -n -A5 -B5 \
             'ksu_handle_sys_reboot' "$REBOOT_C"
 
+      - name: Set KernelSU version to 32767
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          KSU_MAKEFILE="$GITHUB_WORKSPACE/kernel/KernelSU/kernel/Makefile"
+
+          if ! grep -qF 'CFLAGS_ksu.o += -DKSU_VERSION=32733' "$KSU_MAKEFILE"; then
+            echo "ERROR: Original KernelSU version definition not found"
+            exit 1
+          fi
+
+          sed -i \
+            's/CFLAGS_ksu.o += -DKSU_VERSION=32733/CFLAGS_ksu.o += -DKSU_VERSION=32767/' \
+            "$KSU_MAKEFILE"
+
+          grep -n 'KSU_VERSION=' "$KSU_MAKEFILE"
+
+      
       - name: Integrate KernelSU into kernel
         shell: bash
         run: |
