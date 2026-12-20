@@ -16,7 +16,6 @@ jobs:
 
     env:
       KERNEL_BRANCH: niigo_yoka
-      REPAIR_RUN_ID: "50523938521"
 
     steps:
       - name: Install build dependencies
@@ -94,13 +93,53 @@ jobs:
 
           git log -1 --oneline
 
+      - name: Find latest successful KernelSU source preparation
+        id: source_run
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/build-dandelion.yml/runs?status=success&per_page=50"
+
+          curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            "${API_URL}" \
+            | python3 -c '
+          import json
+          import os
+          import sys
+
+          runs = json.load(sys.stdin).get("workflow_runs", [])
+          branch = os.environ["GITHUB_REF_NAME"]
+          matches = [
+              run for run in runs
+              if run.get("head_branch") == branch
+              and run.get("conclusion") == "success"
+          ]
+
+          if not matches:
+              raise SystemExit(
+                  f"No successful build-dandelion.yml run found for branch {branch}"
+              )
+
+          matches.sort(key=lambda run: run.get("run_number", 0), reverse=True)
+          print(matches[0]["id"])
+          ' > source-run-id.txt
+
+          SOURCE_RUN_ID="$(cat source-run-id.txt)"
+          echo "run_id=${SOURCE_RUN_ID}" >> "${GITHUB_OUTPUT}"
+          echo "Using repaired KernelSU source from workflow run ${SOURCE_RUN_ID}"
+
       - name: Download repaired KernelSU source
         uses: actions/download-artifact@v4
         with:
           name: Redmi9A-UAPI7-Repaired-Source
           path: ${{ runner.temp }}/repaired-ksu
           repository: ${{ github.repository }}
-          run-id: 50523938521
+          run-id: ${{ steps.source_run.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Extract repaired KernelSU
@@ -144,6 +183,34 @@ jobs:
           grep -q \
             'KERNEL_SU_UAPI_VERSION 7' \
             "$KSU_DIR/kernel/include/uapi/supercall.h"
+
+          echo "===== Verify complete v3.3.2 kernel port ====="
+
+          grep -q 'READ_ONCE(ksu_manager_appid)' \
+            "$KSU_DIR/kernel/manager/manager_identity.h"
+
+          grep -q 'void ksu_set_manager_appid(uid_t appid)' \
+            "$KSU_DIR/kernel/manager/throne_tracker.c"
+
+          grep -q 'ksu_uid_policy_changed();' \
+            "$KSU_DIR/kernel/manager/throne_tracker.c"
+
+          grep -q 'ksu_uid_policy_changed();' \
+            "$KSU_DIR/kernel/policy/allowlist.c"
+
+          grep -q 'get_unused_fd_flags(O_CLOEXEC)' \
+            "$KSU_DIR/kernel/policy/uid_policy.c"
+
+          grep -q 'anon_inode_getfile' \
+            "$KSU_DIR/kernel/policy/uid_policy.c"
+
+          grep -q '#include "policy/uid_policy.c"' \
+            "$KSU_DIR/kernel/ksu.c"
+
+          grep -q 'inode_rename' \
+            "$KSU_DIR/kernel/manager/pkg_observer.c"
+
+          echo "v3.3.2 UID policy, manager synchronization, and xxKSU observer verified."
 
           if find "$KSU_DIR" -name '*.rej' | grep -q .; then
             echo "Rejected patch files remain."
