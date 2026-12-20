@@ -470,7 +470,7 @@ jobs:
 
           echo "===== Verify compiled KernelSU version ====="
 
-          KSU_OBJECT="out/drivers/kernelsu/kernelsu.o"
+          KSU_OBJECT="out/drivers/kernelsu/ksu.o"
 
           test -s "$KSU_OBJECT"
 
