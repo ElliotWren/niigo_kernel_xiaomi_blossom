@@ -2,6 +2,9 @@ name: Build Redmi 9A Kernel 4.19.325 BakaSU
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - yoka-bakasu-419325
 
 permissions:
   contents: write
