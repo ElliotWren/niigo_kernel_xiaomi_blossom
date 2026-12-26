@@ -1,0 +1,114 @@
+name: Build Redmi 9A Kernel 4.19.325 BakaSU
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build blossom kernel (BakaSU)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache clang cpio curl \
+            device-tree-compiler flex gawk git \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi gcc-arm-linux-gnueabihf \
+            libelf-dev libncurses-dev libssl-dev libxml2-utils lz4 \
+            perl python3 python-is-python3 rsync unzip wget zip zlib1g-dev
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+
+      - name: Verify kernel version and BakaSU hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+          grep -q '^VERSION = 4' Makefile
+          grep -q '^PATCHLEVEL = 19' Makefile
+          grep -q '^SUBLEVEL = 325' Makefile
+
+          grep -q 'ksu_handle_stat' fs/stat.c
+          grep -q 'ksu_handle_newfstat_ret' fs/stat.c
+          grep -q 'ksu_handle_fstat64_ret' fs/stat.c
+          grep -q 'ksu_handle_execveat' fs/exec.c
+          grep -q 'ksu_handle_faccessat' fs/open.c
+          grep -q 'ksu_handle_sys_reboot' kernel/reboot.c
+          grep -q 'ksu_handle_input_handle_event' drivers/input/input.c
+          grep -q 'CONFIG_AUDIT=y' arch/arm64/configs/blossom_defconfig
+
+          echo "Kernel 4.19.325 + BakaSU manual hooks verified."
+
+      - name: Download build.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          wget https://github.com/OctopusROM/kernel_xiaomi_sm8250/raw/refs/heads/lineage-24.0-resukisu/build.sh
+          sha256sum build.sh
+
+      - name: Build kernel (bash build.sh blossom ksu)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash build.sh blossom ksu 2>&1 | tee build.log
+
+      - name: Collect outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh Kernel_AOSP_*.zip
+          sha256sum Kernel_AOSP_*.zip | tee sha256.txt
+          cp build.log kernel-build.log
+
+      - name: Upload kernel zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Redmi9A-BakaSU-4.19.325
+          path: |
+            Kernel_AOSP_*.zip
+            sha256.txt
+            kernel-build.log
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Create pre-release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="bakasu-4.19.325-$(date +%Y%m%d)"
+          cat > release-notes.md <<'EOF'
+          Redmi 9A (dandelion) · BakaSU · Linux 4.19.325（预发布）
+
+          - 内核：Linux 4.19.325（niigo yoka）
+          - Root：BakaSU（manual hook，CONFIG_KSU_MANUAL_HOOK）
+          - 构建：GitHub Actions，按教程用 OctopusROM 的 build.sh（bash build.sh blossom ksu）
+          - 产物：Kernel_AOSP_blossom_KernelSU_*.zip（AnyKernel3，recovery 里 adb sideload 刷入）
+          EOF
+          gh release create "$TAG" Kernel_AOSP_*.zip sha256.txt \
+            --prerelease \
+            --title "Redmi 9A · BakaSU · 4.19.325" \
+            --notes-file release-notes.md
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Redmi9A-BakaSU-Build-Log
+          path: |
+            build.log
+            kernel-build.log
+          if-no-files-found: warn
+          retention-days: 7
