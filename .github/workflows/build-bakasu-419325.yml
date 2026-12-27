@@ -1,4 +1,4 @@
-name: Build Redmi 9A Kernel 4.19.325 BakaSU
+name: Build Redmi 9A Kernel 4.19.325 BakaSU + NoMount
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    name: Build blossom kernel (BakaSU)
+    name: Build blossom kernel (BakaSU + NoMount v2.4.0)
     runs-on: ubuntu-22.04
     timeout-minutes: 240
 
@@ -49,8 +49,28 @@ jobs:
           grep -q 'ksu_handle_sys_reboot' kernel/reboot.c
           grep -q 'ksu_handle_input_handle_event' drivers/input/input.c
           grep -q 'CONFIG_AUDIT=y' arch/arm64/configs/blossom_defconfig
+          grep -q 'CONFIG_NOMOUNT=y' arch/arm64/configs/blossom_defconfig
 
           echo "Kernel 4.19.325 + BakaSU manual hooks verified."
+
+      - name: Integrate NoMount v2.4.0 kernel support
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          curl -fsSL \
+            https://raw.githubusercontent.com/maxsteeel/nomount/v2.4.0/kernel/setup.sh \
+            -o "$RUNNER_TEMP/nomount-setup.sh"
+
+          sh "$RUNNER_TEMP/nomount-setup.sh" v2.4.0
+
+          echo "===== Verify NoMount v2.4.0 integration ====="
+          test -f fs/nomount/nomount.c
+          test -f fs/nomount/Kconfig
+          test -f fs/nomount/Makefile
+          grep -n 'nomount' fs/Makefile
+          grep -n 'fs/nomount/Kconfig' fs/Kconfig
+          git -C NoMount describe --tags --always
 
       - name: Download build.sh
         shell: bash
@@ -65,6 +85,19 @@ jobs:
           set -euo pipefail
           bash build.sh blossom ksu 2>&1 | tee build.log
 
+      - name: Verify compiled NoMount v2.4.0 driver
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          grep -q '^CONFIG_NOMOUNT=y$' out/.config
+          grep -q '^CONFIG_KEYS=y$' out/.config
+          test -s out/fs/nomount/nomount.o
+          grep -Eq 'nomount_init|nm_key_type' out/System.map
+          strings out/vmlinux | grep -q 'NoMount: Loaded successfully'
+
+          echo "Compiled NoMount v2.4.0 built-in driver verified."
+
       - name: Collect outputs
         shell: bash
         run: |
@@ -72,15 +105,17 @@ jobs:
           ls -lh Kernel_AOSP_*.zip
           sha256sum Kernel_AOSP_*.zip | tee sha256.txt
           cp build.log kernel-build.log
+          cp out/.config kernel-config.log
 
       - name: Upload kernel zip
         uses: actions/upload-artifact@v4
         with:
-          name: Redmi9A-BakaSU-4.19.325
+          name: Redmi9A-BakaSU-NoMount-4.19.325
           path: |
             Kernel_AOSP_*.zip
             sha256.txt
             kernel-build.log
+            kernel-config.log
           if-no-files-found: error
           retention-days: 7
 
@@ -91,27 +126,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="bakasu-4.19.325-$(date +%Y%m%d)"
+          TAG="bakasu-4.19.325-nomount-$(date +%Y%m%d)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            TAG="${TAG}-$(git rev-parse --short=7 HEAD)"
+          fi
           cat > release-notes.md <<'EOF'
-          Redmi 9A (dandelion) · BakaSU · Linux 4.19.325（预发布）
+          Redmi 9A (dandelion) · BakaSU · NoMount v2.4.0 · Linux 4.19.325（预发布）
 
           - 内核：Linux 4.19.325（niigo yoka）
           - Root：BakaSU（manual hook，CONFIG_KSU_MANUAL_HOOK）
+          - NoMount：v2.4.0（built-in，CONFIG_NOMOUNT=y）
           - 构建：GitHub Actions，按教程用 OctopusROM 的 build.sh（bash build.sh blossom ksu）
           - 产物：Kernel_AOSP_blossom_KernelSU_*.zip（AnyKernel3，recovery 里 adb sideload 刷入）
           EOF
           gh release create "$TAG" Kernel_AOSP_*.zip sha256.txt \
             --prerelease \
-            --title "Redmi 9A · BakaSU · 4.19.325" \
+            --title "Redmi 9A · BakaSU · NoMount v2.4.0 · 4.19.325" \
             --notes-file release-notes.md
 
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Redmi9A-BakaSU-Build-Log
+          name: Redmi9A-BakaSU-NoMount-Build-Log
           path: |
             build.log
             kernel-build.log
+            kernel-config.log
           if-no-files-found: warn
           retention-days: 7
