@@ -58,11 +58,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          curl -fsSL \
-            https://raw.githubusercontent.com/maxsteeel/nomount/v2.4.0/kernel/setup.sh \
-            -o "$RUNNER_TEMP/nomount-setup.sh"
+          for attempt in 1 2 3 4 5; do
+            rm -rf NoMount
+            if git clone https://github.com/maxsteeel/nomount NoMount; then
+              break
+            fi
+            echo "git clone nomount failed (attempt $attempt), retrying..."
+            sleep $((attempt * 5))
+          done
+          test -f NoMount/kernel/setup.sh
 
-          sh "$RUNNER_TEMP/nomount-setup.sh" v2.4.0
+          sh NoMount/kernel/setup.sh v2.4.0
 
           echo "===== Verify NoMount v2.4.0 integration ====="
           test -f fs/nomount/nomount.c
@@ -76,7 +82,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          wget https://github.com/OctopusROM/kernel_xiaomi_sm8250/raw/refs/heads/lineage-24.0-resukisu/build.sh
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+            https://github.com/OctopusROM/kernel_xiaomi_sm8250/raw/refs/heads/lineage-24.0-resukisu/build.sh \
+            -o build.sh
           sha256sum build.sh
 
       - name: Build kernel (bash build.sh blossom ksu)
@@ -131,7 +139,7 @@ jobs:
             TAG="${TAG}-$(git rev-parse --short=7 HEAD)"
           fi
           cat > release-notes.md <<'EOF'
-          Redmi 9A (dandelion) · BakaSU · NoMount v2.4.0 · Linux 4.19.325（预发布）
+          Redmi 9A (dandelion) · BakaSU · Linux 4.19.325（预发布）
 
           - 内核：Linux 4.19.325（niigo yoka）
           - Root：BakaSU（manual hook，CONFIG_KSU_MANUAL_HOOK）
@@ -141,7 +149,7 @@ jobs:
           EOF
           gh release create "$TAG" Kernel_AOSP_*.zip sha256.txt \
             --prerelease \
-            --title "Redmi 9A · BakaSU · NoMount v2.4.0 · 4.19.325" \
+            --title "Redmi 9A · BakaSU · 4.19.325" \
             --notes-file release-notes.md
 
       - name: Upload build log
